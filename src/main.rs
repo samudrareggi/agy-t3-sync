@@ -6,6 +6,7 @@ mod paths;
 mod process;
 mod quota;
 mod rotate;
+mod rotation_activity;
 mod service;
 mod t3_state;
 mod token;
