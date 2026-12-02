@@ -2,6 +2,7 @@ use crate::config::{load_config, load_state, save_state, RotateState};
 use crate::log::{sanitize_error_line, write_sync_log};
 use crate::paths::{find_antigravity_tools_bin, AppPaths};
 use crate::quota::{load_accounts, refresh_account_quota, refresh_all_quotas, select_candidate};
+use crate::rotation_activity::ensure_idle;
 use crate::t3_state::now_epoch_secs;
 use crate::token::invoke_sync;
 use std::io::Read;
@@ -9,7 +10,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn run_switch_with_timeout(bin: &std::path::Path, target_email: &str, timeout: Duration) -> Result<(i32, String), String> {
+fn run_switch_with_timeout(
+    bin: &std::path::Path,
+    target_email: &str,
+    timeout: Duration,
+) -> Result<(i32, String), String> {
     let mut cmd = Command::new(bin);
     cmd.args(["switch", target_email, "--target", "agy"])
         .stdout(Stdio::piped())
@@ -73,7 +78,7 @@ pub struct SwitchRequest<'a> {
     pub to_pct: &'a str,
 }
 
-pub fn perform_switch(
+fn perform_switch(
     paths: &AppPaths,
     req: &SwitchRequest<'_>,
     quiet: bool,
@@ -143,6 +148,24 @@ pub fn perform_switch(
 }
 
 pub fn maybe_auto_rotate(paths: &AppPaths, quiet: bool, force_mode: Option<&str>) -> bool {
+    rotate_with(
+        paths,
+        quiet,
+        force_mode,
+        refresh_all_quotas,
+        || ensure_idle(paths),
+        |request, state| perform_switch(paths, request, quiet, state),
+    )
+}
+
+fn rotate_with(
+    paths: &AppPaths,
+    quiet: bool,
+    force_mode: Option<&str>,
+    refresh_all: impl FnOnce(&AppPaths, &str) -> bool,
+    check_idle: impl FnOnce() -> Result<(), &'static str>,
+    switch: impl FnOnce(&SwitchRequest<'_>, &mut RotateState) -> bool,
+) -> bool {
     let cfg = load_config(paths);
     let mut state = load_state(paths);
     let now = now_epoch_secs();
@@ -182,9 +205,9 @@ pub fn maybe_auto_rotate(paths: &AppPaths, quiet: bool, force_mode: Option<&str>
             let mode = cfg.rotate_mode.as_str();
             let mut trig = None;
             if matches!(mode, "quota" | "hybrid") {
-                let depleted = current.as_ref().is_none_or(|c| {
-                    !c.eligible || c.monitored_pct.is_some_and(|p| p <= threshold)
-                });
+                let depleted = current
+                    .as_ref()
+                    .is_none_or(|c| !c.eligible || c.monitored_pct.is_some_and(|p| p <= threshold));
                 if depleted {
                     trig = Some("quota");
                 }
@@ -205,7 +228,7 @@ pub fn maybe_auto_rotate(paths: &AppPaths, quiet: bool, force_mode: Option<&str>
         return false;
     };
 
-    if refresh_all_quotas(paths, server_url) {
+    if refresh_all(paths, server_url) {
         state.last_refresh_at = now_epoch_secs();
         let _ = save_state(paths, &state);
         (accounts, current, source_email) = load_accounts(paths, groups);
@@ -237,7 +260,9 @@ pub fn maybe_auto_rotate(paths: &AppPaths, quiet: bool, force_mode: Option<&str>
         let _ = save_state(paths, &state);
         write_sync_log(
             paths,
-            &format!("[rotate] no better eligible candidate available (current={from_label} {from_pct})"),
+            &format!(
+                "[rotate] no better eligible candidate available (current={from_label} {from_pct})"
+            ),
             quiet,
         );
         return false;
@@ -256,5 +281,97 @@ pub fn maybe_auto_rotate(paths: &AppPaths, quiet: bool, force_mode: Option<&str>
         from_pct: &from_pct,
         to_pct: &to_pct,
     };
-    perform_switch(paths, &req, quiet, &mut state)
+    if force_mode.is_none() {
+        if let Err(reason) = check_idle() {
+            write_sync_log(paths, &format!("[rotate] deferred: {reason}"), quiet);
+            return false;
+        }
+    }
+    switch(&req, &mut state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{save_config, Config};
+    use std::fs;
+
+    #[test]
+    fn deferred_rotation_rechecks_quota_and_candidate_and_preserves_manual_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = AppPaths::from_roots(
+            root.into(),
+            root.join("t3"),
+            root.join("sync"),
+            root.join("accounts"),
+        );
+        save_config(
+            &paths,
+            &Config {
+                quota_threshold: 19,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(&paths.accounts_dir).unwrap();
+        let write_accounts = |current, first, second| {
+            let account = |id, pct| {
+                serde_json::json!({
+                    "id": id, "email": format!("{id}@example.com"),
+                    "token": {"refresh_token": "fixture"},
+                    "quota": {"models": [{"name": "gemini", "percentage": pct}]}
+                })
+            };
+            fs::write(&paths.accounts_index_path, serde_json::json!({
+                "current_agy_account_id": "current",
+                "accounts": [account("current", current), account("first", first), account("second", second)]
+            }).to_string()).unwrap();
+        };
+        write_accounts(19, 80, 60);
+        for blocked in [Err("busy"), Err("unknown")] {
+            assert!(!rotate_with(
+                &paths,
+                true,
+                None,
+                |_, _| false,
+                || blocked,
+                |_, _| { panic!("deferred rotation reached the account write") }
+            ));
+            assert_eq!(load_state(&paths).last_rotate_attempt_at, 0.0);
+        }
+
+        write_accounts(20, 80, 90);
+        assert!(!rotate_with(
+            &paths,
+            true,
+            None,
+            |_, _| false,
+            || Ok(()),
+            |_, _| { panic!("recovered quota reached the account write") }
+        ));
+        write_accounts(19, 80, 90);
+        assert!(rotate_with(
+            &paths,
+            true,
+            None,
+            |_, _| false,
+            || Ok(()),
+            |req, _| {
+                assert_eq!(req.target_email, "second@example.com");
+                true
+            }
+        ));
+        assert!(rotate_with(
+            &paths,
+            true,
+            Some("best"),
+            |_, _| false,
+            || { panic!("manual rotation must bypass the guard") },
+            |req, _| {
+                assert_eq!(req.target_email, "second@example.com");
+                true
+            }
+        ));
+    }
 }

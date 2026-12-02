@@ -61,6 +61,12 @@ agy-t3-sync config --auto-restart-idle --idle-grace 5
 agy-t3-sync config --disable                    # Keep token sync running without auto-rotation
 ```
 
+Automatic rotation checks local activity just before switching accounts. It defers while T3 reports Antigravity runs, pending requests or background work, or while Orca reports an Antigravity agent as working, blocked or waiting. An unreadable T3 database or an unavailable, incomplete or unrecognized inventory from an installed Orca also defers rotation. The watcher logs the reason and checks quota and candidates again on its regular interval. Manual `rotate-now` and `rotate-next` still switch immediately.
+
+The guard reads the configured `T3CODE_HOME` (default `~/.t3`) and runs `orca agent list --environment local --json` if Orca is installed. Make `orca-ide` or `orca` available on the watcher's PATH or in `~/.local/bin`. This covers work visible to those two local manager inventories. Standalone Antigravity processes, Orca terminals that have yet to report, and other T3 data directories are outside that inventory. The managers can start new work between the activity read and the account write.
+
+To activate after installing a build with the guard, restart the watcher using your normal service workflow. If you use the CLI to register the watcher, run the updated `agy-t3-sync install --no-server` with your existing `--interval` if customized. The quota threshold remains in the existing config.
+
 Legacy `--status`, `--doctor`, `--install`, `--uninstall`, `--rotate-now`, `--rotate-next`, `--restart-agy`, `--rotate-config`, and `--once` flags are also supported.
 
 ## Agent Skill (`/agy-t3-sync`)

@@ -1,6 +1,7 @@
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,6 +55,65 @@ pub fn now_epoch_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Read all activity signals in one SQLite snapshot. Unknown schema or malformed
+/// Antigravity data must not be treated as proof that the account is idle.
+pub fn antigravity_busy(db_path: &Path, profile_dirs: &HashSet<String>) -> Option<bool> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = Connection::open_with_flags(db_path, flags).ok()?;
+    conn.busy_timeout(Duration::from_secs(2)).ok()?;
+    let tx = conn.transaction().ok()?;
+    let mut instance_ids = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT COALESCE(provider_instance_id, provider)
+             FROM orchestration_v2_projection_runs",
+            )
+            .ok()?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+        for row in rows {
+            let id = row.ok()?;
+            let profile_dir = format!("{:x}", Sha256::digest(id.as_bytes()));
+            if profile_dirs.contains(&profile_dir) {
+                instance_ids.push(id);
+            }
+        }
+    }
+    tx.query_row(
+        "WITH agy_threads AS (
+             SELECT * FROM orchestration_v2_projection_provider_threads
+             WHERE driver = 'antigravity' OR provider = 'antigravity' OR provider_instance_id = 'antigravity'
+         ), agy_instances AS (
+             SELECT value FROM json_each(?1)
+             UNION SELECT provider_instance_id FROM agy_threads
+             UNION SELECT provider FROM agy_threads
+         ), agy_runs AS (
+             SELECT thread_id, status FROM orchestration_v2_projection_runs
+             WHERE provider = 'antigravity' OR provider_instance_id = 'antigravity'
+                OR provider_instance_id IN agy_instances OR provider IN agy_instances
+         )
+         SELECT EXISTS (
+             SELECT 1 FROM agy_runs WHERE status IS NULL OR status NOT IN (?2, ?3, ?4, ?5, ?6)
+         ) OR EXISTS (
+             SELECT 1 FROM agy_threads
+             WHERE status IS NULL OR status NOT IN (?7, ?8, ?9, ?10, ?11, ?12)
+                OR COALESCE(json_type(payload_json), '') <> 'object'
+                OR COALESCE(json_type(payload_json, '$.pendingBackgroundTasks'), 'array') <> 'array'
+                OR json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+         ) OR EXISTS (
+             SELECT 1 FROM orchestration_v2_projection_runtime_requests
+             WHERE (resolved_at IS NULL OR status IS NULL OR status = 'pending')
+               AND thread_id IN (SELECT thread_id FROM agy_runs UNION SELECT thread_id FROM agy_threads)
+         )",
+        rusqlite::params_from_iter(
+            std::iter::once(serde_json::to_string(&instance_ids).ok()?.as_str())
+                .chain(TERMINAL_RUN_STATUSES)
+                .chain(IDLE_PROVIDER_THREAD_STATUSES),
+        ),
+        |row| row.get(0),
+    ).ok()
 }
 
 /// Query T3 `statev2.sqlite` strictly read-only for busy, recently completed, or pending threads.
@@ -268,5 +328,54 @@ mod tests {
         assert!(busy.contains("t-req"));
         assert!(busy.contains("t-grace"));
         assert!(!busy.contains("t-idle"));
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_activity_scopes_runs_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("statev2.sqlite");
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), None);
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), None);
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs (
+                thread_id TEXT, provider TEXT, provider_instance_id TEXT, status TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, provider TEXT, provider_instance_id TEXT, driver TEXT, status TEXT, payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_runtime_requests (
+                thread_id TEXT, status TEXT, resolved_at TEXT
+             );
+             INSERT INTO orchestration_v2_projection_runs VALUES ('other', 'codex', 'codex', 'running');
+             INSERT INTO orchestration_v2_projection_provider_threads
+                VALUES ('agy', 'personal-2', 'personal-2', 'antigravity', 'idle', '{}');"
+        ).unwrap();
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), Some(false));
+        conn.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES ('queued', 'custom', 'custom', 'queued');").unwrap();
+        let profile_dirs = HashSet::from([format!("{:x}", Sha256::digest(b"custom"))]);
+        assert_eq!(antigravity_busy(&db, &profile_dirs), Some(true));
+        conn.execute_batch(
+            "DELETE FROM orchestration_v2_projection_runs WHERE thread_id = 'queued';",
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES ('agy', 'personal-2', 'personal-2', 'running');").unwrap();
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), Some(true));
+        conn.execute_batch("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE thread_id='agy';
+                            INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('agy', 'pending', NULL);").unwrap();
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), Some(true));
+        conn.execute_batch("DELETE FROM orchestration_v2_projection_runtime_requests;
+                            UPDATE orchestration_v2_projection_provider_threads SET payload_json='{\"pendingBackgroundTasks\":[1]}';").unwrap();
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), Some(true));
+        conn.execute_batch(
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json='invalid';",
+        )
+        .unwrap();
+        assert_eq!(antigravity_busy(&db, &HashSet::new()), None);
     }
 }
