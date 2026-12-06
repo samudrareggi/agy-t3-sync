@@ -4,7 +4,8 @@ Single-binary, cross-platform CLI & background daemon that keeps **T3 Code**'s b
 
 ## Features
 
-- **Real-time token sync (`oauth-personal`)**: Watches `~/.gemini/antigravity-cli/antigravity-oauth-token` every 5 seconds and atomically syncs it into all T3 Code `oauth-personal` Antigravity profiles (skipping `gemini-api-key` / proxy profiles), with automatic backup rotation (keeping the latest 3 backups).
+- **Real-time token sync (`oauth-personal`)**: Watches `~/.gemini/antigravity-cli/antigravity-oauth-token` every 5 seconds and atomically syncs it into active, managed T3 Code `oauth-personal` Antigravity profiles (skipping `gemini-api-key` / proxy, disabled, orphaned, and excluded profiles), with automatic backup rotation (keeping the latest 3 backups).
+- **Multi-profile targeting & collision avoidance**: Resolves T3 profile names (`instanceId` / `displayName`) from `<T3CODE_HOME>/userdata/settings.json`, supports `--sync-profiles` / `--exclude-profiles` scoping across sync, idle restarts, and activity deferral, and automatically reserves accounts active in any unmanaged enabled profile (whether listed in `--exclude-profiles` or omitted from `--sync-profiles`) during rotation (`avoid_excluded_profile_accounts`).
 - **Quota & schedule auto-rotate**: Monitors active account quota via `antigravity-server` (`http://127.0.0.1:8045`), automatically triggers `antigravity-tools switch <email> --target agy` when remaining quota falls below threshold (`<= 10%` by default), and supports `quota`, `schedule`, and `hybrid` modes.
 - **Idle-safe process recycling (`auto_restart_idle`)**: Reads T3 Code's `statev2.sqlite` strictly read-only to identify stale `antigravity acp` workers from before the latest rotation. Idle workers are restarted cleanly (so the next turn resumes on the new account via `session/resume`), while running turns, pending approvals, or background tasks remain untouched until finished + grace period.
 - **Per-bucket status view (`status`)**: Refreshes live quotas via `antigravity-server` by default (use `--no-refresh` for cached data) and displays remaining quota across **Gemini Models** and **Claude & GPT Models** with both **5-hour** and **Weekly** windows plus reset countdowns.
@@ -52,14 +53,22 @@ agy-t3-sync install [--no-server]               # Install & start background wat
 agy-t3-sync uninstall [--with-server]           # Stop & remove background service
 ```
 
-### Auto-Rotate Configuration
+### Auto-Rotate & Multi-Profile Configuration
 
 ```sh
 agy-t3-sync config --groups gemini,claude --threshold 15
 agy-t3-sync config --mode hybrid --schedule-minutes 60
 agy-t3-sync config --auto-restart-idle --idle-grace 5
 agy-t3-sync config --disable                    # Keep token sync running without auto-rotation
+
+# Multi-profile T3 Code scoping (match by instanceId, displayName, or >=6-char directory hash prefix)
+agy-t3-sync config --exclude-profiles antigravity_secondary
+agy-t3-sync config --sync-profiles antigravity
+agy-t3-sync config --clear-exclude-profiles --clear-sync-profiles
+agy-t3-sync config --avoid-excluded-accounts true
 ```
+
+When T3 Code has multiple Antigravity provider instances in `<T3CODE_HOME>/userdata/settings.json`, `agy-t3-sync` automatically skips disabled and orphaned profile folders. Profiles excluded via `--exclude-profiles` (or omitted from `--sync-profiles`) keep their own OAuth tokens, are never restarted by `auto_restart_idle` or `restart-agy`, and do not block auto-rotation of managed profiles. With `avoid_excluded_profile_accounts` enabled (default), rotation also reserves accounts currently active in any unmanaged enabled profile (both profiles listed in `--exclude-profiles` and profiles omitted from `--sync-profiles`) so managed and pinned profiles do not drain the same account's quota.
 
 Automatic rotation checks local activity just before switching accounts. It defers while T3 reports Antigravity runs, pending requests or background work, or while Orca reports an Antigravity agent as working, blocked or waiting. An unreadable T3 database or an unavailable, incomplete or unrecognized inventory from an installed Orca also defers rotation. The watcher logs the reason and checks quota and candidates again on its regular interval. Manual `rotate-now` and `rotate-next` still switch immediately.
 

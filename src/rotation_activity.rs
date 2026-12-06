@@ -1,5 +1,7 @@
+use crate::config::load_config;
 use crate::paths::{executable_in_path, AppPaths};
-use crate::t3_state::antigravity_busy;
+use crate::t3_state::{antigravity_busy, antigravity_busy_with_scope, ActivityScope};
+use crate::token::discover_t3_profiles;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -27,13 +29,26 @@ fn t3_busy(paths: &AppPaths) -> Option<bool> {
         return Some(false);
     }
 
-    // New or queued runs may use a custom instance ID before a provider thread exists.
+    let cfg = load_config(paths);
+    let discovered = discover_t3_profiles(paths, &cfg)?;
+    if cfg.has_profile_filters() && discovered.managed.is_empty() {
+        return None;
+    }
+    if let Some(scope) = discovered.activity_scope(&cfg) {
+        return antigravity_busy_with_scope(
+            &paths.t3_state_db,
+            &ActivityScope::ManagedOnly(&scope),
+        );
+    }
+
+    // Legacy / minimal fallback when settings.json has no providerInstances and no profile filters are set:
+    // new or queued runs may use a custom instance ID before a provider thread exists.
     let mut profile_dirs = HashSet::new();
     if paths.profiles_root.try_exists().ok()? {
         for entry in paths.profiles_root.read_dir().ok()? {
             let entry = entry.ok()?;
             if entry.metadata().ok()?.is_dir() {
-                profile_dirs.insert(entry.file_name().into_string().ok()?);
+                profile_dirs.insert(entry.file_name().into_string().ok()?.to_ascii_lowercase());
             }
         }
     }
@@ -186,6 +201,111 @@ mod tests {
                 false
             )),
             None
+        );
+    }
+
+    #[test]
+    fn t3_busy_ignores_excluded_profile_and_fails_closed_on_bad_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let paths = AppPaths::from_roots(
+            home.clone(),
+            home.join(".t3"),
+            home.join(".config").join("agy-t3-sync"),
+            home.join(".antigravity_tools"),
+        );
+
+        let primary_hash = crate::token::sha256_hex("antigravity");
+        let secondary_hash = crate::token::sha256_hex("antigravity_secondary");
+        std::fs::create_dir_all(paths.t3_settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.t3_settings_path,
+            json!({
+                "providerInstances": {
+                    "antigravity": { "driver": "antigravity", "enabled": true },
+                    "antigravity_secondary": { "driver": "antigravity", "displayName": "Alt", "enabled": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for hash in [&primary_hash, &secondary_hash] {
+            let acp = paths.profiles_root.join(hash).join("antigravity-acp");
+            std::fs::create_dir_all(&acp).unwrap();
+            std::fs::write(
+                acp.join("settings.json"),
+                r#"{"auth":{"type":"oauth-personal"}}"#,
+            )
+            .unwrap();
+        }
+
+        let conn = rusqlite::Connection::open(&paths.t3_state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs (
+                thread_id TEXT, provider TEXT, provider_instance_id TEXT, status TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                thread_id TEXT, provider TEXT, provider_instance_id TEXT, driver TEXT, status TEXT, payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_runtime_requests (
+                thread_id TEXT, status TEXT, resolved_at TEXT
+             );
+             INSERT INTO orchestration_v2_projection_runs
+                VALUES ('t-alt', 'antigravity', 'antigravity_secondary', 'running');
+             INSERT INTO orchestration_v2_projection_provider_threads
+                VALUES ('t-alt', 'antigravity', 'antigravity_secondary', 'antigravity', 'running', '{}');",
+        )
+        .unwrap();
+
+        crate::config::save_config(
+            &paths,
+            &crate::config::Config {
+                exclude_profiles: vec!["antigravity_secondary".into()],
+                ..crate::config::Config::default()
+            },
+        )
+        .unwrap();
+
+        // Excluded profile is running, managed profile is idle -> not busy
+        assert_eq!(t3_busy(&paths), Some(false));
+
+        // Managed profile starts running -> busy
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('t-main', 'antigravity', 'antigravity', 'running')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(t3_busy(&paths), Some(true));
+
+        // Corrupted settings.json -> fails closed (None)
+        std::fs::write(&paths.t3_settings_path, "not-json").unwrap();
+        assert_eq!(t3_busy(&paths), None);
+
+        // Restore valid settings.json, then set filter matching 0 profiles -> fails closed (None)
+        std::fs::write(
+            &paths.t3_settings_path,
+            json!({
+                "providerInstances": {
+                    "antigravity": { "driver": "antigravity", "enabled": true },
+                    "antigravity_secondary": { "driver": "antigravity", "displayName": "Alt", "enabled": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::config::save_config(
+            &paths,
+            &crate::config::Config {
+                sync_profiles: vec!["nonexistent_profile".into()],
+                ..crate::config::Config::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(t3_busy(&paths), None);
+        assert!(
+            crate::process::get_managed_busy_thread_ids(&paths, &crate::config::load_config(&paths))
+                .is_none()
         );
     }
 }

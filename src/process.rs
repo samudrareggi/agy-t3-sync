@@ -1,8 +1,8 @@
-use crate::config::{load_config, load_state};
+use crate::config::{load_config, load_state, Config};
 use crate::log::write_sync_log;
 use crate::paths::{canonical_or_raw, AppPaths};
-use crate::t3_state::get_busy_thread_ids;
-use crate::token::{get_t3_profiles, invoke_sync, read_token_info, sync_source_generation};
+use crate::t3_state::get_busy_thread_ids_with_scope;
+use crate::token::{discover_t3_profiles, invoke_sync, read_token_info, sync_source_generation};
 use std::collections::HashSet;
 use std::path::Path;
 use std::process;
@@ -38,14 +38,27 @@ fn is_t3_acp_cmdline(args: &[String]) -> bool {
 }
 
 fn oauth_profile_dir_set(paths: &AppPaths) -> HashSet<String> {
+    let cfg = load_config(paths);
+    let Some(discovered) = discover_t3_profiles(paths, &cfg) else {
+        return HashSet::new();
+    };
     let mut set = HashSet::new();
-    for profile in get_t3_profiles(paths) {
+    for profile in discovered.managed {
         if let Some(parent) = profile.acp_dir.parent() {
             set.insert(normalize_path_key(parent));
             set.insert(normalize_path_key(&canonical_or_raw(parent)));
         }
     }
     set
+}
+
+pub fn get_managed_busy_thread_ids(paths: &AppPaths, cfg: &Config) -> Option<HashSet<String>> {
+    let discovered = discover_t3_profiles(paths, cfg)?;
+    if cfg.has_profile_filters() && discovered.managed.is_empty() {
+        return None;
+    }
+    let scope = discovered.activity_scope(cfg);
+    get_busy_thread_ids_with_scope(&paths.t3_state_db, cfg.idle_grace_seconds, scope.as_ref())
 }
 
 fn normalize_path_key(p: &Path) -> String {
@@ -574,7 +587,7 @@ pub fn reconcile_idle_agy_processes(paths: &AppPaths, quiet: bool) -> usize {
         return 0;
     }
 
-    let Some(busy) = get_busy_thread_ids(&paths.t3_state_db, cfg.idle_grace_seconds) else {
+    let Some(busy) = get_managed_busy_thread_ids(paths, &cfg) else {
         return 0;
     };
 
@@ -628,5 +641,72 @@ mod tests {
             parse_gemini_dir_arg(&args).as_deref(),
             Some(r"C:\Users\Example\.t3\userdata\providers\antigravity\abcd")
         );
+    }
+
+    #[test]
+    fn oauth_profile_dir_set_scopes_to_managed_profiles_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let paths = AppPaths::from_roots(
+            home.clone(),
+            home.join(".t3"),
+            home.join(".config").join("agy-t3-sync"),
+            home.join(".antigravity_tools"),
+        );
+
+        let primary_hash = crate::token::sha256_hex("antigravity");
+        let secondary_hash = crate::token::sha256_hex("antigravity_secondary");
+        let disabled_hash = crate::token::sha256_hex("antigravity_disabled");
+        let orphan_hash = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+        std::fs::create_dir_all(paths.t3_settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.t3_settings_path,
+            serde_json::json!({
+                "providerInstances": {
+                    "antigravity": { "driver": "antigravity", "enabled": true },
+                    "antigravity_secondary": { "driver": "antigravity", "displayName": "PinnedAlt", "enabled": true },
+                    "antigravity_disabled": { "driver": "antigravity", "enabled": false }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for hash in [&primary_hash, &secondary_hash, &disabled_hash, orphan_hash] {
+            let acp = paths.profiles_root.join(hash).join("antigravity-acp");
+            std::fs::create_dir_all(&acp).unwrap();
+            std::fs::write(
+                acp.join("settings.json"),
+                r#"{"auth":{"type":"oauth-personal"}}"#,
+            )
+            .unwrap();
+        }
+
+        crate::config::save_config(
+            &paths,
+            &Config {
+                exclude_profiles: vec!["PinnedAlt".into()],
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let managed_dirs = oauth_profile_dir_set(&paths);
+        let primary_dir = paths.profiles_root.join(&primary_hash);
+        let secondary_dir = paths.profiles_root.join(&secondary_hash);
+        let disabled_dir = paths.profiles_root.join(&disabled_hash);
+        let orphan_dir = paths.profiles_root.join(orphan_hash);
+
+        assert!(matches_oauth_dir(primary_dir.to_str(), &managed_dirs));
+        assert!(!matches_oauth_dir(secondary_dir.to_str(), &managed_dirs));
+        assert!(!matches_oauth_dir(disabled_dir.to_str(), &managed_dirs));
+        assert!(!matches_oauth_dir(orphan_dir.to_str(), &managed_dirs));
+
+        // Malformed settings.json fails safe: matches no processes so none can be killed
+        std::fs::write(&paths.t3_settings_path, "{").unwrap();
+        let empty_dirs = oauth_profile_dir_set(&paths);
+        assert!(empty_dirs.is_empty());
+        assert!(!matches_oauth_dir(primary_dir.to_str(), &empty_dirs));
     }
 }

@@ -483,16 +483,19 @@ pub fn format_account_status(acc: &AccountRecord) -> &'static str {
     }
 }
 
-pub fn select_candidate<'a>(
+pub fn select_candidate_excluding<'a>(
     accounts: &'a [AccountRecord],
     current: Option<&AccountRecord>,
     threshold: i32,
     reason: &str,
+    excluded_emails: &HashSet<String>,
 ) -> Option<&'a AccountRecord> {
-    let others: Vec<&AccountRecord> = accounts
-        .iter()
-        .filter(|a| a.eligible && current.is_none_or(|c| a.id != c.id))
-        .collect();
+    let is_candidate = |a: &&AccountRecord| {
+        a.eligible
+            && current.is_none_or(|c| a.id != c.id)
+            && !excluded_emails.contains(&a.email.trim().to_ascii_lowercase())
+    };
+    let others: Vec<&AccountRecord> = accounts.iter().filter(is_candidate).collect();
     if others.is_empty() {
         return None;
     }
@@ -504,7 +507,7 @@ pub fn select_candidate<'a>(
         let ring_others: Vec<&AccountRecord> = accounts[ring_start..]
             .iter()
             .chain(accounts[..ring_start].iter())
-            .filter(|a| a.eligible && current.is_none_or(|c| a.id != c.id))
+            .filter(is_candidate)
             .collect();
 
         if let Some(found) = ring_others
@@ -611,10 +614,15 @@ mod tests {
         let cur = &accounts[0];
 
         // Quota mode picks highest eligible > threshold ("d" at 80%)
-        assert_eq!(select_candidate(&accounts, Some(cur), 10, "quota").unwrap().id, "d");
+        assert_eq!(
+            select_candidate_excluding(&accounts, Some(cur), 10, "quota", &HashSet::new())
+                .unwrap()
+                .id,
+            "d"
+        );
         // Schedule / round-robin mode skips ineligible "b" and picks next healthy "c"
         assert_eq!(
-            select_candidate(&accounts, Some(cur), 10, "schedule")
+            select_candidate_excluding(&accounts, Some(cur), 10, "schedule", &HashSet::new())
                 .unwrap()
                 .id,
             "c"
@@ -630,5 +638,38 @@ mod tests {
         let now = parse_iso_timestamp("2026-11-26T02:30:00Z").unwrap();
         assert_eq!(format_bucket_cell(Some(&b), now), " 0.2% (2h30m)");
         assert_eq!(format_bucket_cell(None, now), "n/a");
+    }
+
+    #[test]
+    fn candidate_selection_skips_excluded_profile_emails_in_quota_and_schedule_modes() {
+        let accounts = vec![
+            mk_account("a", 5, true, 0),
+            mk_account("b", 95, true, 1),
+            mk_account("c", 70, true, 2),
+        ];
+        let cur = &accounts[0];
+        let reserved = HashSet::from(["b@example.com".to_string()]);
+
+        // Quota mode skips reserved "b" (95%) and picks "c" (70%)
+        assert_eq!(
+            select_candidate_excluding(&accounts, Some(cur), 10, "quota", &reserved)
+                .unwrap()
+                .id,
+            "c"
+        );
+        // Schedule ring mode skips reserved "b" and picks "c" without breaking ring order_index
+        assert_eq!(
+            select_candidate_excluding(&accounts, Some(cur), 10, "schedule", &reserved)
+                .unwrap()
+                .id,
+            "c"
+        );
+
+        // If all other candidates are reserved, returns None rather than colliding
+        let all_reserved =
+            HashSet::from(["b@example.com".to_string(), "c@example.com".to_string()]);
+        assert!(
+            select_candidate_excluding(&accounts, Some(cur), 10, "quota", &all_reserved).is_none()
+        );
     }
 }

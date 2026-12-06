@@ -19,7 +19,8 @@ use lock::{get_running_watcher_pid, WatcherLock};
 use log::{sanitize_error_line, write_sync_log};
 use paths::AppPaths;
 use process::{
-    find_t3_agy_processes, get_ancestor_pids, reconcile_idle_agy_processes, terminate_pid,
+    find_t3_agy_processes, get_ancestor_pids, get_managed_busy_thread_ids,
+    reconcile_idle_agy_processes, terminate_pid,
 };
 use quota::{
     check_server_health, format_account_status, format_bucket_cell, load_account_quota_buckets,
@@ -27,12 +28,15 @@ use quota::{
 };
 use rotate::maybe_auto_rotate;
 use service::{get_systemd_status, install_service, uninstall_service};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use t3_state::{get_busy_thread_ids, now_epoch_secs};
-use token::{get_t3_profiles, invoke_sync, read_token_info};
+use t3_state::now_epoch_secs;
+use token::{
+    collect_excluded_profile_accounts, discover_t3_profiles, invoke_sync, read_token_info,
+};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum RotateModeArg {
@@ -83,6 +87,21 @@ struct ConfigArgs {
     /// Grace seconds after thread completion before stopping stale T3 agy process
     #[arg(long, value_parser = clap::value_parser!(u64))]
     idle_grace: Option<u64>,
+    /// Comma-separated or repeated T3 profiles to sync (instanceId, displayName, or >=6-char hash prefix)
+    #[arg(long, value_delimiter = ',', conflicts_with = "clear_sync_profiles")]
+    sync_profiles: Option<Vec<String>>,
+    /// Clear sync_profiles allowlist (sync all active enabled oauth-personal profiles)
+    #[arg(long, conflicts_with = "sync_profiles")]
+    clear_sync_profiles: bool,
+    /// Comma-separated or repeated T3 profiles to exclude from sync, activity checks, and restarts
+    #[arg(long, value_delimiter = ',', conflicts_with = "clear_exclude_profiles")]
+    exclude_profiles: Option<Vec<String>>,
+    /// Clear exclude_profiles denylist
+    #[arg(long, conflicts_with = "exclude_profiles")]
+    clear_exclude_profiles: bool,
+    /// Skip accounts active in any unmanaged enabled T3 profile (excluded via --exclude-profiles or omitted from --sync-profiles) during rotation (true/false)
+    #[arg(long, alias = "avoid-excluded-profile-accounts")]
+    avoid_excluded_accounts: Option<bool>,
 }
 
 impl ConfigArgs {
@@ -97,6 +116,11 @@ impl ConfigArgs {
             || self.schedule_minutes.is_some()
             || self.cooldown.is_some()
             || self.idle_grace.is_some()
+            || self.sync_profiles.is_some()
+            || self.clear_sync_profiles
+            || self.exclude_profiles.is_some()
+            || self.clear_exclude_profiles
+            || self.avoid_excluded_accounts.is_some()
     }
 }
 
@@ -290,29 +314,77 @@ fn cmd_status(paths: &AppPaths, refresh: bool) -> i32 {
         .unwrap_or("(no token)");
     println!("{:<14} {}", "agy / source", src_label);
 
-    for profile in get_t3_profiles(paths) {
-        let dst = read_token_info(&profile.token);
-        let in_sync = match (&dst, &src) {
-            (Some(d), Some(s)) => d.refresh == s.refresh && d.email == s.email,
-            _ => false,
-        };
-        let status_tag = if in_sync { "in sync" } else { "DIFFERENT" };
-        let legacy = if profile.acp_dir.join("acp_token.json").is_file() {
-            " (+ legacy acp_token.json)"
-        } else {
-            ""
-        };
-        let dst_label = dst
-            .as_ref()
-            .map(|d| d.email.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("(no token)");
+    let mut multi_profile_warning = false;
+    match discover_t3_profiles(paths, &cfg) {
+        None => {
+            println!(
+                "{:<14} [WARN] T3 settings.json is unreadable, invalid, or missing providerInstances; sync & restarts paused",
+                "T3 profiles"
+            );
+        }
+        Some(discovered) => {
+            if discovered.managed.len() >= 2 && !cfg.has_profile_filters() {
+                multi_profile_warning = true;
+            }
+            if cfg.has_profile_filters() && discovered.managed.is_empty() {
+                println!(
+                    "{:<14} [WARN] profile filters matched 0 managed profiles; sync and auto-rotation are paused.",
+                    "T3 profiles"
+                );
+            }
+            if !discovered.ambiguous_selectors.is_empty() {
+                println!(
+                    "{:<14} [WARN] ambiguous profile hash prefix(es) ignored (use longer prefix or instanceId): {}",
+                    "T3 profiles",
+                    discovered.ambiguous_selectors.join(", ")
+                );
+            }
+            for profile in &discovered.managed {
+                let dst = read_token_info(&profile.token);
+                let in_sync = match (&dst, &src) {
+                    (Some(d), Some(s)) => d.refresh == s.refresh && d.email == s.email,
+                    _ => false,
+                };
+                let status_tag = if in_sync { "in sync" } else { "DIFFERENT" };
+                let legacy = if profile.acp_dir.join("acp_token.json").is_file() {
+                    " (+ legacy acp_token.json)"
+                } else {
+                    ""
+                };
+                let dst_label = dst
+                    .as_ref()
+                    .map(|d| d.email.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(no token)");
+                println!(
+                    "{:<14} {}: {}  [{}]{}",
+                    "T3 profile",
+                    profile.label(),
+                    dst_label,
+                    status_tag,
+                    legacy
+                );
+            }
+            for profile in &discovered.excluded {
+                let dst = read_token_info(&profile.token);
+                let dst_label = dst
+                    .as_ref()
+                    .map(|d| d.email.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(no token)");
+                println!(
+                    "{:<14} {}: {}  [excluded]",
+                    "T3 profile",
+                    profile.label(),
+                    dst_label
+                );
+            }
+        }
+    }
+    if multi_profile_warning {
         println!(
-            "{:<14} {}  [{}]{}",
-            format!("T3 {}", profile.name),
-            dst_label,
-            status_tag,
-            legacy
+            "{:<14} Multiple active profiles are syncing to one account; use `config --exclude-profiles` or `--sync-profiles` to separate them.",
+            "note"
         );
     }
 
@@ -346,7 +418,7 @@ fn cmd_status(paths: &AppPaths, refresh: bool) -> i32 {
         "0 running".to_string()
     } else {
         let since = state.active_source_since;
-        let busy = get_busy_thread_ids(&paths.t3_state_db, cfg.idle_grace_seconds);
+        let busy = get_managed_busy_thread_ids(paths, &cfg);
         let mut stale_busy = 0usize;
         let mut stale_idle = 0usize;
         let mut fresh = 0usize;
@@ -397,6 +469,14 @@ fn cmd_status(paths: &AppPaths, refresh: bool) -> i32 {
         println!("{:<14} {}  {} -> {} [{}]", "last rotate", ts, frm, to, rsn);
     }
 
+    let reserved_emails: HashSet<String> = if cfg.avoid_excluded_profile_accounts {
+        collect_excluded_profile_accounts(paths, &cfg)
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+
     let (accounts, active, _) = load_accounts(paths, &cfg.monitored_groups);
     if !accounts.is_empty() {
         let now = now_epoch_secs();
@@ -429,7 +509,13 @@ fn cmd_status(paths: &AppPaths, refresh: bool) -> i32 {
                     .unwrap_or_else(|| "n/a".to_string());
                 let cell_5h = format_bucket_cell(buckets.get(b5h_key), now);
                 let cell_wk = format_bucket_cell(buckets.get(bwk_key), now);
-                let st = format_account_status(acc);
+                let base_status = format_account_status(acc);
+                let is_reserved = reserved_emails.contains(&acc.email.trim().to_ascii_lowercase());
+                let st = if is_reserved {
+                    format!("{base_status} (excluded profile)")
+                } else {
+                    base_status.to_string()
+                };
                 println!(
                     "  {mark} {:<28} {:<6} {:>4} {:<16} {:<16} {st}",
                     acc.email, acc.tier, eff_str, cell_5h, cell_wk
@@ -511,6 +597,34 @@ fn cmd_restart_agy(paths: &AppPaths) -> i32 {
     0
 }
 
+fn apply_selector_args(
+    target: &mut Vec<String>,
+    clear: bool,
+    items: Option<&[String]>,
+    flag_name: &str,
+    clear_flag_name: &str,
+) -> Result<Option<Vec<String>>, String> {
+    if clear {
+        target.clear();
+        return Ok(None);
+    }
+    let Some(raw) = items else {
+        return Ok(None);
+    };
+    let cleaned: Vec<String> = raw
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(format!(
+            "{flag_name} must contain at least one profile selector (use {clear_flag_name} to clear)."
+        ));
+    }
+    *target = cleaned.clone();
+    Ok(Some(cleaned))
+}
+
 fn cmd_rotate_config(paths: &AppPaths, args: &ConfigArgs) -> i32 {
     let mut cfg = load_config(paths);
     if args.enable {
@@ -549,6 +663,93 @@ fn cmd_rotate_config(paths: &AppPaths, args: &ConfigArgs) -> i32 {
     }
     if let Some(grace) = args.idle_grace {
         cfg.idle_grace_seconds = grace;
+    }
+    let supplied_sync = match apply_selector_args(
+        &mut cfg.sync_profiles,
+        args.clear_sync_profiles,
+        args.sync_profiles.as_deref(),
+        "--sync-profiles",
+        "--clear-sync-profiles",
+    ) {
+        Ok(val) => val,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return 2;
+        }
+    };
+    let supplied_exclude = match apply_selector_args(
+        &mut cfg.exclude_profiles,
+        args.clear_exclude_profiles,
+        args.exclude_profiles.as_deref(),
+        "--exclude-profiles",
+        "--clear-exclude-profiles",
+    ) {
+        Ok(val) => val,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return 2;
+        }
+    };
+    if let Some(avoid) = args.avoid_excluded_accounts {
+        cfg.avoid_excluded_profile_accounts = avoid;
+    }
+
+    cfg = cfg.normalize();
+
+    if (supplied_sync.is_some() || supplied_exclude.is_some()) && paths.profiles_root.is_dir() {
+        let Some(discovered) = discover_t3_profiles(paths, &cfg) else {
+            eprintln!(
+                "Error: cannot validate profile selectors because T3 settings.json is unreadable, invalid, or missing providerInstances ({}).",
+                paths.t3_settings_path.display()
+            );
+            return 2;
+        };
+        let all_profiles: Vec<&token::T3Profile> = discovered
+            .managed
+            .iter()
+            .chain(discovered.excluded.iter())
+            .collect();
+        let mut ambiguous = Vec::new();
+        let mut unmatched = Vec::new();
+        for sel in supplied_sync
+            .iter()
+            .flatten()
+            .chain(supplied_exclude.iter().flatten())
+        {
+            if discovered.selector_is_ambiguous(sel) {
+                ambiguous.push(sel.as_str());
+            } else if !all_profiles
+                .iter()
+                .any(|p| discovered.selector_matches_profile(p, sel))
+            {
+                unmatched.push(sel.as_str());
+            }
+        }
+        if !ambiguous.is_empty() || !unmatched.is_empty() {
+            let available = if all_profiles.is_empty() {
+                "(none found)".to_string()
+            } else {
+                all_profiles
+                    .iter()
+                    .map(|p| p.label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !ambiguous.is_empty() {
+                eprintln!(
+                    "Error: ambiguous profile hash prefix(es) matched multiple directories: {} (use a longer prefix, instanceId, or displayName).",
+                    ambiguous.join(", ")
+                );
+            }
+            if !unmatched.is_empty() {
+                eprintln!(
+                    "Error: profile selector(s) matched 0 discovered T3 profiles: {}.",
+                    unmatched.join(", ")
+                );
+            }
+            eprintln!("Available T3 profiles: {available}");
+            return 2;
+        }
     }
 
     if let Err(err) = save_config(paths, &cfg) {
@@ -741,5 +942,132 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agy-t3-sync", "--status", "--refresh", "--no-refresh"]).is_err()
         );
+    }
+
+    #[test]
+    fn config_multi_profile_flags_parse_and_validate_conflicts() {
+        let cli = Cli::try_parse_from([
+            "agy-t3-sync",
+            "config",
+            "--sync-profiles",
+            "antigravity,work",
+            "--exclude-profiles",
+            "alt1",
+            "--exclude-profiles",
+            "alt2",
+            "--avoid-excluded-accounts",
+            "false",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Config(args)) => {
+                assert!(args.any_set());
+                assert_eq!(
+                    args.sync_profiles,
+                    Some(vec!["antigravity".to_string(), "work".to_string()])
+                );
+                assert_eq!(
+                    args.exclude_profiles,
+                    Some(vec!["alt1".to_string(), "alt2".to_string()])
+                );
+                assert_eq!(args.avoid_excluded_accounts, Some(false));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Alias works
+        let alias_cli = Cli::try_parse_from([
+            "agy-t3-sync",
+            "config",
+            "--avoid-excluded-profile-accounts",
+            "true",
+        ])
+        .unwrap();
+        match alias_cli.command {
+            Some(Commands::Config(args)) => {
+                assert_eq!(args.avoid_excluded_accounts, Some(true));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Clear flags conflict with list flags
+        assert!(Cli::try_parse_from([
+            "agy-t3-sync",
+            "config",
+            "--sync-profiles",
+            "antigravity",
+            "--clear-sync-profiles",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "agy-t3-sync",
+            "config",
+            "--exclude-profiles",
+            "alt",
+            "--clear-exclude-profiles",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn config_rejects_unmatched_and_ambiguous_profile_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let paths = AppPaths::from_roots(
+            home.clone(),
+            home.join(".t3"),
+            home.join(".config").join("agy-t3-sync"),
+            home.join(".antigravity_tools"),
+        );
+
+        let primary_hash = token::sha256_hex("antigravity");
+        let hash_a = "aabbcc1111111111222222222233333333334444444444555555555566666666";
+        let hash_b = "aabbcc9999999999888888888877777777776666666666555555555544444444";
+
+        for h in [primary_hash.as_str(), hash_a, hash_b] {
+            let acp = paths.profiles_root.join(h).join("antigravity-acp");
+            std::fs::create_dir_all(&acp).unwrap();
+            std::fs::write(
+                acp.join("settings.json"),
+                r#"{"auth":{"type":"oauth-personal"}}"#,
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(paths.t3_settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.t3_settings_path,
+            serde_json::json!({
+                "providerInstances": {
+                    "antigravity": { "driver": "antigravity", "enabled": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Typo selector returns exit 2 and does NOT persist
+        let typo_args = ConfigArgs {
+            exclude_profiles: Some(vec!["antigravity_typo".into()]),
+            ..ConfigArgs::default()
+        };
+        assert_eq!(cmd_rotate_config(&paths, &typo_args), 2);
+        assert!(load_config(&paths).exclude_profiles.is_empty());
+
+        // Valid selector succeeds and persists
+        let valid_args = ConfigArgs {
+            sync_profiles: Some(vec!["antigravity".into()]),
+            ..ConfigArgs::default()
+        };
+        assert_eq!(cmd_rotate_config(&paths, &valid_args), 0);
+        assert_eq!(load_config(&paths).sync_profiles, vec!["antigravity"]);
+
+        // Without providerInstances, ambiguous hex prefix matching hash_a and hash_b is rejected
+        std::fs::remove_file(&paths.t3_settings_path).unwrap();
+        let ambig_args = ConfigArgs {
+            exclude_profiles: Some(vec!["aabbcc".into()]),
+            ..ConfigArgs::default()
+        };
+        assert_eq!(cmd_rotate_config(&paths, &ambig_args), 2);
+        assert!(load_config(&paths).exclude_profiles.is_empty());
     }
 }

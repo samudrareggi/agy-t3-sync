@@ -7,6 +7,7 @@ pub struct AppPaths {
     pub source_token: PathBuf,
     pub t3_home: PathBuf,
     pub profiles_root: PathBuf,
+    pub t3_settings_path: PathBuf,
     pub t3_state_db: PathBuf,
     pub base_dir: PathBuf,
     pub log_path: PathBuf,
@@ -50,6 +51,7 @@ impl AppPaths {
             .join("userdata")
             .join("providers")
             .join("antigravity");
+        let t3_settings_path = t3_home.join("userdata").join("settings.json");
         let t3_state_db = t3_home.join("userdata").join("statev2.sqlite");
 
         Self {
@@ -57,6 +59,7 @@ impl AppPaths {
             source_token,
             t3_home,
             profiles_root,
+            t3_settings_path,
             t3_state_db,
             log_path: base_dir.join("sync.log"),
             backup_dir: base_dir.join("backups"),

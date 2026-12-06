@@ -48,6 +48,9 @@ Map the user's request or `/agy-t3-sync` arguments as follows:
 - `--cooldown <seconds >= 10>`
 - `--auto-restart-idle` / `--no-auto-restart-idle`
 - `--idle-grace <seconds>`
+- `--sync-profiles <list>` / `--clear-sync-profiles` (match by `instanceId`, `displayName`, or >=6-char hash prefix)
+- `--exclude-profiles <list>` / `--clear-exclude-profiles` (`exclude_profiles` wins over `sync_profiles`)
+- `--avoid-excluded-accounts <true|false>` (alias `--avoid-excluded-profile-accounts`; default `true`)
 
 ## Reporting Guidance
 
