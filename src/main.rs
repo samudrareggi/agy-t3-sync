@@ -261,6 +261,12 @@ fn cmd_watch(paths: &AppPaths, interval: u64) -> i32 {
         }
     }
 
+    write_sync_log(
+        paths,
+        &format!("watcher stopped (pid {})", std::process::id()),
+        true,
+    );
+
     0
 }
 

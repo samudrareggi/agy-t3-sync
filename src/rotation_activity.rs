@@ -80,13 +80,17 @@ fn local_orca_busy(paths: &AppPaths) -> Option<bool> {
 fn read_orca_agents(bin: &Path) -> Option<Value> {
     const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut child = Command::new(bin)
-        .args(["agent", "list", "--environment", "local", "--json"])
+    let mut cmd = Command::new(bin);
+    cmd.args(["agent", "list", "--environment", "local", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
