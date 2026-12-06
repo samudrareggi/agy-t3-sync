@@ -4,6 +4,27 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 
+fn default_true() -> bool {
+    true
+}
+
+fn normalize_profile_selectors(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
@@ -19,6 +40,12 @@ pub struct Config {
     pub idle_grace_seconds: u64,
     pub max_backups: usize,
     pub server_url: String,
+    #[serde(default)]
+    pub sync_profiles: Vec<String>,
+    #[serde(default)]
+    pub exclude_profiles: Vec<String>,
+    #[serde(default = "default_true")]
+    pub avoid_excluded_profile_accounts: bool,
 }
 
 impl Default for Config {
@@ -36,6 +63,9 @@ impl Default for Config {
             idle_grace_seconds: 5,
             max_backups: 3,
             server_url: "http://127.0.0.1:8045".to_string(),
+            sync_profiles: Vec::new(),
+            exclude_profiles: Vec::new(),
+            avoid_excluded_profile_accounts: true,
         }
     }
 }
@@ -73,7 +103,13 @@ impl Config {
         } else {
             trimmed
         };
+        self.sync_profiles = normalize_profile_selectors(&self.sync_profiles);
+        self.exclude_profiles = normalize_profile_selectors(&self.exclude_profiles);
         self
+    }
+
+    pub fn has_profile_filters(&self) -> bool {
+        !self.sync_profiles.is_empty() || !self.exclude_profiles.is_empty()
     }
 
     pub fn summary(&self) -> String {
@@ -92,6 +128,25 @@ impl Config {
             parts.push(format!("restart-idle=on({}s)", self.idle_grace_seconds));
         } else {
             parts.push("restart-idle=off".to_string());
+        }
+        if !self.sync_profiles.is_empty() {
+            parts.push(format!("sync-profiles={}", self.sync_profiles.join(",")));
+        }
+        if !self.exclude_profiles.is_empty() {
+            parts.push(format!(
+                "exclude-profiles={}",
+                self.exclude_profiles.join(",")
+            ));
+        }
+        if self.has_profile_filters() || !self.avoid_excluded_profile_accounts {
+            parts.push(format!(
+                "avoid-excluded-accounts={}",
+                if self.avoid_excluded_profile_accounts {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
         }
         parts.join(" | ")
     }
@@ -188,5 +243,35 @@ mod tests {
         save_config(&paths, &cfg).unwrap();
         let loaded = load_config(&paths);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn legacy_config_defaults_multi_profile_fields_and_normalizes_selectors() {
+        let legacy_json = r#"{"auto_rotate":true,"rotate_mode":"quota","quota_threshold":10}"#;
+        let parsed: Config = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.sync_profiles.is_empty());
+        assert!(parsed.exclude_profiles.is_empty());
+        assert!(parsed.avoid_excluded_profile_accounts);
+
+        let cfg = Config {
+            sync_profiles: vec![
+                " antigravity ".into(),
+                "Antigravity".into(),
+                "".into(),
+                "WorkProfile".into(),
+            ],
+            exclude_profiles: vec![" AltProfile ".into(), "altprofile".into()],
+            avoid_excluded_profile_accounts: false,
+            ..Config::default()
+        }
+        .normalize();
+
+        assert_eq!(cfg.sync_profiles, vec!["antigravity", "WorkProfile"]);
+        assert_eq!(cfg.exclude_profiles, vec!["AltProfile"]);
+        assert!(!cfg.avoid_excluded_profile_accounts);
+        let summary = cfg.summary();
+        assert!(summary.contains("sync-profiles=antigravity,WorkProfile"));
+        assert!(summary.contains("exclude-profiles=AltProfile"));
+        assert!(summary.contains("avoid-excluded-accounts=off"));
     }
 }

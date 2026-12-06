@@ -3,7 +3,7 @@ use crate::lock::get_running_watcher_pid;
 use crate::paths::{find_antigravity_server_bin, find_antigravity_tools_bin, AppPaths};
 use crate::quota::{check_server_health, load_accounts};
 use crate::service::get_systemd_status;
-use crate::token::{get_t3_profiles, read_token_info};
+use crate::token::{discover_t3_profiles, read_token_info};
 
 #[cfg(any(target_os = "linux", windows))]
 use crate::paths::executable_in_path;
@@ -15,23 +15,89 @@ pub fn cmd_doctor(paths: &AppPaths) -> i32 {
     println!("agy-t3-sync doctor\n");
 
     // 1. T3 Code profiles & statev2.sqlite
-    let profiles = get_t3_profiles(paths);
     if !paths.t3_home.is_dir() {
         println!("[MISSING] T3 Code data dir: not found ({})", paths.t3_home.display());
         notes.push("Install/run T3 Code and sign in to Antigravity (Google account) first.".into());
-    } else if profiles.is_empty() {
-        println!(
-            "[WARN]    T3 Antigravity oauth-personal profiles: none found in {}",
-            paths.profiles_root.display()
-        );
-        notes.push("Add/sign in an Antigravity (Google account / oauth-personal) provider in T3 Code.".into());
     } else {
-        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
-        println!(
-            "[OK]      T3 oauth-personal profile(s): {} ({})",
-            profiles.len(),
-            names.join(", ")
-        );
+        match discover_t3_profiles(paths, &cfg) {
+            None => {
+                println!(
+                    "[WARN]    T3 settings.json is unreadable, invalid, or missing providerInstances ({}); profile sync is paused.",
+                    paths.t3_settings_path.display()
+                );
+                notes.push(format!(
+                    "Verify {} is valid JSON and contains providerInstances when using custom profile selectors.",
+                    paths.t3_settings_path.display()
+                ));
+            }
+            Some(discovered) if discovered.managed.is_empty() && discovered.excluded.is_empty() => {
+                println!(
+                    "[WARN]    T3 Antigravity oauth-personal profiles: none found in {}",
+                    paths.profiles_root.display()
+                );
+                if cfg.has_profile_filters() {
+                    println!(
+                        "[WARN]    Profile filters matched 0 managed profiles; sync and auto-rotation are paused."
+                    );
+                }
+                if !discovered.ambiguous_selectors.is_empty() {
+                    println!(
+                        "[WARN]    Ambiguous profile hash prefix(es) matched multiple directories and were ignored: {}",
+                        discovered.ambiguous_selectors.join(", ")
+                    );
+                }
+                notes.push("Add/sign in an Antigravity (Google account / oauth-personal) provider in T3 Code.".into());
+            }
+            Some(discovered) => {
+                if !discovered.managed.is_empty() {
+                    let names: Vec<String> = discovered.managed.iter().map(|p| p.label()).collect();
+                    println!(
+                        "[OK]      T3 managed oauth-personal profile(s): {} ({})",
+                        discovered.managed.len(),
+                        names.join(", ")
+                    );
+                } else {
+                    println!(
+                        "[WARN]    T3 managed oauth-personal profile(s): 0 (profile filters matched 0 profiles; sync and auto-rotation are paused)"
+                    );
+                    if cfg.has_profile_filters() {
+                        notes.push(
+                            "Profile filters matched 0 managed profiles. Check `sync_profiles` / `exclude_profiles` via `agy-t3-sync config`."
+                                .into(),
+                        );
+                    }
+                }
+                if !discovered.excluded.is_empty() {
+                    let names: Vec<String> =
+                        discovered.excluded.iter().map(|p| p.label()).collect();
+                    println!(
+                        "[INFO]    T3 excluded oauth-personal profile(s): {} ({})",
+                        discovered.excluded.len(),
+                        names.join(", ")
+                    );
+                }
+                if !discovered.ambiguous_selectors.is_empty() {
+                    println!(
+                        "[WARN]    Ambiguous profile hash prefix(es) matched multiple directories and were ignored: {}",
+                        discovered.ambiguous_selectors.join(", ")
+                    );
+                    notes.push(
+                        "Replace ambiguous profile hash prefixes with a longer hash prefix, instanceId, or displayName."
+                            .into(),
+                    );
+                }
+                if discovered.managed.len() >= 2 && !cfg.has_profile_filters() {
+                    println!(
+                        "[WARN]    {} active T3 profiles are all syncing to a single agy account.",
+                        discovered.managed.len()
+                    );
+                    notes.push(
+                        "Multiple active T3 Antigravity profiles are syncing to the same account. Run `agy-t3-sync config --exclude-profiles <name>` or `--sync-profiles <name>` if you want separate accounts per profile."
+                            .into(),
+                    );
+                }
+            }
+        }
     }
 
     if paths.t3_state_db.is_file() {
